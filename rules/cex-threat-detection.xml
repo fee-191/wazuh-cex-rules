@@ -1,0 +1,149 @@
+<!--
+  CEX Threat Detection Rules for Wazuh
+  Thiết kế dựa trên phân tích các vụ hack CEX: Bybit, Mixin, Ronin, Upbit, KuCoin
+  Áp dụng cho: SIEM monitoring của sàn giao dịch crypto
+-->
+
+<group name="cex,threat_detection">
+
+  <!-- ===== 1. CREDENTIAL THEFT / SESSION HIJACKING ===== -->
+  <!-- Pattern từ Bybit 2025, Mixin 2023: stolen cloud credentials -->
+
+  <rule id="100001" level="12">
+    <if_group>authentication_success</if_group>
+    <match>aws|gcloud|azure</match>
+    <user type="pcre2">^(?!ci-|deploy-|svc-).*</user>
+    <time>22:00 - 06:00</time>
+    <description>Cloud console login outside business hours — possible stolen session token</description>
+    <mitre>
+      <id>T1078.004</id>
+    </mitre>
+    <group>cloud,credential_access</group>
+  </rule>
+
+  <rule id="100002" level="14">
+    <if_sid>100001</if_sid>
+    <different_srcgeoip />
+    <description>Cloud login from new geolocation after off-hours login — high confidence stolen credentials</description>
+    <mitre>
+      <id>T1078.004</id>
+      <id>T1528</id>
+    </mitre>
+    <group>cloud,credential_access,high_confidence</group>
+  </rule>
+
+  <!-- ===== 2. SUSPICIOUS S3 / CLOUD STORAGE WRITES ===== -->
+  <!-- Pattern từ Bybit 2025, Mixin 2023: production JS file modified via S3 -->
+
+  <rule id="100010" level="15">
+    <if_group>amazon-s3</if_group>
+    <match>PutObject|DeleteObject</match>
+    <field name="s3.bucket" type="pcre2">prod|production|frontend|static</field>
+    <description>Write to production S3 bucket — potential supply chain attack (cf. Bybit 2025)</description>
+    <mitre>
+      <id>T1565.001</id>
+    </mitre>
+    <group>s3,supply_chain,critical</group>
+  </rule>
+
+  <rule id="100011" level="15">
+    <if_sid>100010</if_sid>
+    <field name="s3.key" type="pcre2">\.js$|\.ts$|_app|chunk</field>
+    <description>JavaScript file written to production S3 — immediate alert (Bybit attack pattern)</description>
+    <mitre>
+      <id>T1565.001</id>
+    </mitre>
+    <group>s3,supply_chain,critical,js_tampering</group>
+  </rule>
+
+  <!-- ===== 3. HOT WALLET ANOMALY ===== -->
+  <!-- Pattern từ Upbit 2019, KuCoin 2020: large single-transaction drain -->
+
+  <rule id="100020" level="13">
+    <match>withdrawal|transfer_out|wallet_debit</match>
+    <field name="amount_usd" type="pcre2">^[5-9]\d{4}$|^\d{6,}</field>
+    <description>Single withdrawal exceeds $50,000 — velocity check required</description>
+    <mitre>
+      <id>T1657</id>
+    </mitre>
+    <group>wallet,financial,velocity</group>
+  </rule>
+
+  <rule id="100021" level="15">
+    <if_sid>100020</if_sid>
+    <timeframe>60</timeframe>
+    <same_field>wallet_address</same_field>
+    <frequency>3</frequency>
+    <description>Multiple large withdrawals from same wallet in 60s — hot wallet drain in progress</description>
+    <mitre>
+      <id>T1657</id>
+    </mitre>
+    <group>wallet,financial,critical,drain</group>
+  </rule>
+
+  <!-- ===== 4. PRIVILEGE ESCALATION / IAM ABUSE ===== -->
+  <!-- Pattern chung: attacker enumerate IAM sau khi có initial access -->
+
+  <rule id="100030" level="10">
+    <match>ListRoles|ListPolicies|ListUsers|GetPolicy</match>
+    <field name="user_agent" type="pcre2">kali|nmap|burp|metasploit</field>
+    <description>IAM enumeration from security tool user-agent — possible attacker reconnaissance</description>
+    <mitre>
+      <id>T1087.004</id>
+    </mitre>
+    <group>iam,reconnaissance</group>
+  </rule>
+
+  <rule id="100031" level="12">
+    <match>AttachRolePolicy|CreateAccessKey|CreateLoginProfile</match>
+    <field name="user_type" negate="yes">service_account</field>
+    <timeframe>300</timeframe>
+    <frequency>3</frequency>
+    <description>Rapid IAM privilege operations by non-service account — possible persistence setup</description>
+    <mitre>
+      <id>T1098</id>
+    </mitre>
+    <group>iam,persistence</group>
+  </rule>
+
+  <!-- ===== 5. MULTI-SIG / VALIDATOR KEY ABUSE ===== -->
+  <!-- Pattern từ Ronin 2022, WazirX 2024 -->
+
+  <rule id="100040" level="14">
+    <match>validator_sign|multisig_approve|signing_request</match>
+    <field name="signer_count" type="pcre2">^[4-9]$|^\d{2}</field>
+    <field name="time_since_last_sign" type="pcre2">^[0-9]$|^1[0-9]$|^2[0-3]$</field>
+    <description>Multiple validator signatures within 24h — unusual signing frequency (Ronin pattern)</description>
+    <mitre>
+      <id>T1657</id>
+    </mitre>
+    <group>multisig,validator,anomaly</group>
+  </rule>
+
+  <!-- ===== 6. PHISHING INDICATOR — JOB SCAM PATTERN ===== -->
+  <!-- Pattern từ Bybit 2025, Mixin 2023, Ronin 2022: Lazarus LinkedIn job scam -->
+
+  <rule id="100050" level="10">
+    <if_group>syslog</if_group>
+    <match>linkedin|job.*offer|interview|assessment|test.*project</match>
+    <field name="process" type="pcre2">browser|chrome|firefox|edge</field>
+    <description>Job offer content accessed from privileged workstation — social engineering awareness</description>
+    <mitre>
+      <id>T1566</id>
+    </mitre>
+    <group>phishing,social_engineering,awareness</group>
+  </rule>
+
+  <rule id="100051" level="13">
+    <if_group>syslog</if_group>
+    <match>yaml.load|yaml\.load\(|subprocess\.run|eval\(|exec\(</match>
+    <field name="process" type="pcre2">python3?|python\.exe</field>
+    <field name="path" type="pcre2">Downloads|Desktop|tmp|temp</field>
+    <description>Unsafe Python code execution from user download path — possible malicious project (Bybit/Mixin pattern)</description>
+    <mitre>
+      <id>T1059.006</id>
+    </mitre>
+    <group>execution,malware,critical</group>
+  </rule>
+
+</group>
